@@ -810,6 +810,10 @@ public class MainActivity extends Activity {
     static final String RIGHT_EDGE_HOME = "right-edge-home";
     static final String PIN_SCREEN = "pin-screen";
     private boolean pinAttemptedThisResume;
+    private final ScreenPinState screenPin = new ScreenPinState();
+    /** How long after startLockTask() the pin is looked for: Android grants it asynchronously. */
+    private static final long PIN_CONFIRM_MS = 1000;
+    private final Runnable confirmScreenPin = this::syncScreenPin;
 
     /**
      * Single shared policy for right-edge gesture handling and exclusion: a right-edge swipe is
@@ -837,6 +841,7 @@ public class MainActivity extends Activity {
     /** Unpins if pinned so separate-affinity activities like SettingsActivity can launch. */
     void unpinIfPinned() {
         if (!isScreenPinned()) return;
+        screenPin.releaseAsked();
         try {
             stopLockTask();
         } catch (IllegalStateException | SecurityException e) {
@@ -850,13 +855,29 @@ public class MainActivity extends Activity {
             unpinIfPinned();
             return;
         }
+        if (!requestScreenPin()) {
+            android.widget.Toast.makeText(this, R.string.nav_pin_unavailable,
+                    android.widget.Toast.LENGTH_LONG).show();
+        }
+    }
+
+    /** Asks for the pin; false when Android refuses. */
+    private boolean requestScreenPin() {
+        screenPin.requested();
         try {
             startLockTask();
         } catch (IllegalStateException | SecurityException e) {
             android.util.Log.w("iDroid", "startLockTask unavailable", e);
-            android.widget.Toast.makeText(this, R.string.nav_pin_unavailable,
-                    android.widget.Toast.LENGTH_LONG).show();
+            return false;
         }
+        volumeHandler.removeCallbacks(confirmScreenPin);
+        volumeHandler.postDelayed(confirmScreenPin, PIN_CONFIRM_MS);
+        return true;
+    }
+
+    private void syncScreenPin() {
+        android.os.PowerManager power = getSystemService(android.os.PowerManager.class);
+        screenPin.observed(isScreenPinned(), power == null || power.isInteractive());
     }
 
     /**
@@ -1305,6 +1326,8 @@ public class MainActivity extends Activity {
     @Override
     protected void onResume() {
         super.onResume();
+        syncScreenPin();
+        screenPin.returned();
         if (!isFinishing() && (AppLanguage.needsRefresh(this)
                 || appliedThemeMode != ThemePrefs.mode(this))) {
             if (pendingQuickActions) {
@@ -1359,6 +1382,7 @@ public class MainActivity extends Activity {
     protected void onPause() {
         resumed = false;
         pinAttemptedThisResume = false;
+        syncScreenPin();
         bluetooth.focus(false);
         returnKey.cancel();
         inputFocus(false);
@@ -1387,6 +1411,8 @@ public class MainActivity extends Activity {
     @Override
     public void onWindowFocusChanged(boolean hasFocus) {
         super.onWindowFocusChanged(hasFocus);
+        syncScreenPin();
+        if (hasFocus) screenPin.returned();
         View decor = getWindow().peekDecorView();
         if (mic != null) mic.focus(resumed && hasFocus && !isInPictureInPictureMode());
         bluetooth.focus(resumed && hasFocus && !isInPictureInPictureMode());
@@ -1400,13 +1426,10 @@ public class MainActivity extends Activity {
                 quickActions.show();
             } else floatWatchIfReady();
             applyImmersiveMode();
-            if (wantsScreenPin() && !pinAttemptedThisResume && !isScreenPinned() && !isInPictureInPictureMode()) {
+            if (wantsScreenPin() && !pinAttemptedThisResume && screenPin.putsBack()
+                    && !isScreenPinned() && !isInPictureInPictureMode()) {
                 pinAttemptedThisResume = true;
-                try {
-                    startLockTask();
-                } catch (IllegalStateException | SecurityException e) {
-                    android.util.Log.w("iDroid", "auto startLockTask unavailable", e);
-                }
+                requestScreenPin();
             }
         } else {
             returnKey.cancel();
@@ -1820,6 +1843,8 @@ public class MainActivity extends Activity {
     protected void onStop() {
         if (timerWake != null) { timerWake.stop(); timerWake = null; }
         started = false;
+        syncScreenPin();
+        screenPin.stopped();
         lockEntryPending = true;  // coming back from here is an entry
         if (panel != null) {
             // Leaving for another app locks iOS, where its Lock Screen is asked for.
